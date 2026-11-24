@@ -33,7 +33,10 @@ echo "===== $(hostname) start $(date) ====="
 # ---- 1. trace libraries --------------------------------------------------
 need=()
 for cls in car pedestrian cyclist; do
-  [ -f "$TR/trace_${cls}_hard.pkl" ] || need+=($cls)
+  # Missing, or written with the old labels (easy = dense): rebuild. The rebuild is
+  # deterministic, so old libraries come back with the same objects, relabelled.
+  python "$AG/build_nuscenes_traces_multiclass.py" --check --out_dir "$TR" --classes $cls \
+      > /dev/null 2>&1 || need+=($cls)
 done
 if [ ${#need[@]} -gt 0 ]; then
   echo ">>> building traces for: ${need[*]}"

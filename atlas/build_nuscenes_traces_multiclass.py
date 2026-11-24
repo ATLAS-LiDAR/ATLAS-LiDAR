@@ -9,8 +9,17 @@ assets alongside it. This script reuses its extraction convention but:
   * writes trace_<name>_{easy,medium,hard}.pkl (the sensor assets are untouched),
   * filters by nuScenes attribute, so 'cyclist' = bicycle WITH a rider
     (nuScenes 'bicycle' boxes also cover parked, riderless bicycles),
-  * bins easy/medium/hard by point-density quantiles WITHIN each class, so a
-    pedestrian 'easy' is dense for a pedestrian rather than for a car.
+  * bins easy/medium/hard by point-count terciles WITHIN each class, so a
+    pedestrian 'easy' is sparse for a pedestrian rather than for a car.
+
+Difficulty follows the Waymo ATLAS kit: it is the attacker's difficulty, so 'easy' is
+the sparsest third (fewest points to spoof) and 'hard' the densest third (Waymo: Vehicle
+traces with 100-200 / 300-500 / 500-1000 points). This is the reverse of
+build_nuscenes_assets.py, whose car trace_{easy,hard}.pkl - and the original
+ATLAS-nuScenes inject_{global,relative}_{easy,hard} splits built from them - use
+easy = dense. The terciles and the subsampling are unchanged, only the labels are
+swapped: trace_<name>_hard.pkl here holds exactly the objects an earlier version of this
+script wrote to trace_<name>_easy.pkl, and vice versa.
 
 The trace dicts keep the exact format generate_data_{global,relative}_nuscenes.py
 reads ({"points", "box", "n_points", "range"}), plus "cls", so they can be passed
@@ -41,7 +50,10 @@ CLASS_SPECS = {
 
 def parse_args():
     p = argparse.ArgumentParser()
-    p.add_argument("--dataroot", required=True,
+    p.add_argument("--check", action="store_true",
+                   help="only verify that the trace_<class>_{easy,medium,hard}.pkl in --out_dir "
+                        "use the current labels (easy sparsest, hard densest); exit 1 otherwise")
+    p.add_argument("--dataroot",
                    help="nuScenes v1.0-trainval dir with samples/ and the info pkls")
     p.add_argument("--info", default="nuscenes_infos_10sweeps_train.pkl",
                    help="info pkl to extract traces from (train = no val leakage)")
@@ -129,10 +141,12 @@ def write_buckets(name, traces, out_dir, seed, max_per_bucket):
     print(f"[traces] {name}: {len(traces)} objects | points/obj min/med/max = "
           f"{n_pts.min()}/{int(np.median(n_pts))}/{n_pts.max()}")
     q33, q66 = np.percentile(n_pts, [33, 66])
+    # Insertion order (densest first) is the order the subsampling RNG is consumed in;
+    # keep it so each bucket draws the same objects as before the relabelling.
     buckets = {
-        "easy":   [t for t in traces if t["n_points"] >= q66],
+        "hard":   [t for t in traces if t["n_points"] >= q66],
         "medium": [t for t in traces if q33 <= t["n_points"] < q66],
-        "hard":   [t for t in traces if t["n_points"] < q33],
+        "easy":   [t for t in traces if t["n_points"] < q33],
     }
     rng = np.random.default_rng(seed)
     for diff, lst in buckets.items():
@@ -148,8 +162,34 @@ def write_buckets(name, traces, out_dir, seed, max_per_bucket):
               f"pts med {int(np.median(nn))} | mean range {rr.mean():.1f}m -> {path}")
 
 
+def check_labels(out_dir, classes):
+    """True when every class's library has median points easy < medium < hard."""
+    ok = True
+    for name in classes:
+        med = {}
+        for diff in ("easy", "medium", "hard"):
+            path = os.path.join(out_dir, f"trace_{name}_{diff}.pkl")
+            if not os.path.exists(path):
+                print(f"[check] {name}: missing {path}")
+                ok = False
+                break
+            with open(path, "rb") as f:
+                med[diff] = float(np.median([t["n_points"] for t in pkl.load(f)]))
+        else:
+            good = med["easy"] < med["medium"] < med["hard"]
+            print(f"[check] {name}: median points easy/medium/hard = "
+                  f"{med['easy']:g}/{med['medium']:g}/{med['hard']:g} -> "
+                  f"{'ok' if good else 'OLD LABELS (easy = dense); rebuild this library'}")
+            ok &= good
+    return ok
+
+
 def main():
     args = parse_args()
+    if args.check:
+        raise SystemExit(0 if check_labels(args.out_dir, args.classes) else 1)
+    if args.dataroot is None:
+        raise SystemExit("--dataroot is required unless --check is given")
     os.makedirs(args.out_dir, exist_ok=True)
     meta_dir = args.meta_dir or os.path.join(args.dataroot, "v1.0-trainval")
 

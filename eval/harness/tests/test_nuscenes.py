@@ -85,7 +85,7 @@ class AsrTests(unittest.TestCase):
     def setUp(self):
         self.target = [0, 0, 0, 6, 2, 2, 0]
         self.dataset = SimpleNamespace(atlas_by_token={'a': dict(spoof_gt=self.target, segment='s', frame_index=0,
-                                                                 atk_n_spoof_k=0)})
+                                                                 atk_n_spoof_k=0, atk_active_this_frame=True)})
 
     def score(self, attack, config, names, cls=None, iou=.3):
         annos = [dict(metadata={'token': 'a'}, boxes_lidar=np.array([self.target] * len(names)),
@@ -110,6 +110,56 @@ class AsrTests(unittest.TestCase):
         self.assertEqual((asr, summary['target_class']), (0., 'pedestrian'))
         asr, summary = self.score('inject', 'inject_global_pedestrian_easy', ['pedestrian'])
         self.assertEqual((asr, summary['num_target_fully_occluded']), (1., 1))
+
+    def graded(self, attack, config, preds, rows=None, iou=.3):
+        """preds: {token: [(iou, name, score), ...]}; the stand-in IoU is read from box x."""
+        rows = rows or {tok: {} for tok in preds}
+        dataset = SimpleNamespace(atlas_by_token={
+            tok: dict(spoof_gt=self.target, segment='s', frame_index=i, atk_n_spoof_k=5, **rows[tok])
+            for i, tok in enumerate(preds)})
+        annos = [dict(metadata={'token': tok}, boxes_lidar=np.array([[o, 0, 0, 6, 2, 2, 0] for o, _, _ in p]).reshape(-1, 7),
+                      score=np.array([s for _, _, s in p]), name=np.array([n for _, n, _ in p]))
+                 for tok, p in preds.items()]
+        args = SimpleNamespace(atlas_attack=attack, atlas_config=config, atlas_target_class=None,
+                               atlas_iou_thresh=iou, atlas_score_thresh=0)
+        with tempfile.TemporaryDirectory() as d:
+            atlas.evaluate(dataset, annos, args, Path(d), logging.getLogger('test'),
+                           iou_fn=lambda boxes, target: np.asarray(boxes)[:, 0])
+            return json.loads((Path(d) / 'atlas_asr.json').read_text())['summary']
+
+    def test_removal_scores_only_frames_where_the_gate_fired(self):
+        preds = {'fired': [], 'gated': [(.9, 'car', .9)], 'fired2': [(.9, 'car', .9)]}
+        rows = {'fired': dict(atk_active_this_frame=True), 'gated': dict(atk_active_this_frame=False),
+                'fired2': dict(atk_active_this_frame=True)}
+        s = self.graded('removal', 'removal_az20', preds, rows)
+        self.assertEqual((s['num_target_frames'], s['num_inactive_frames'], s['num_attacked_frames']), (2, 1, 3))
+        self.assertEqual(s['asr'], .5)               # hidden in 'fired' only
+        self.assertAlmostEqual(s['asr_all_frames'], 1 / 3)
+        self.assertEqual(s['inactive_frames_missed'], 0.)
+        with self.assertRaises(ValueError):           # the gate flag is required for removal
+            self.graded('removal', 'removal_az20', {'x': []}, {'x': {}})
+
+    def test_waymo_rule_for_injection(self):
+        preds = {
+            'iou05': [(.5, 'car', .9)],                       # nuScenes rule hit (0.3), Waymo miss (0.7)
+            'iou08': [(.8, 'car', .9)],                       # hit under both
+            'blocked': [(.9, 'truck', .9), (.8, 'car', .9)],  # Waymo: best-IoU box is a truck
+            'low': [(.8, 'car', .2)],                         # Waymo hit only at score cutoff 0.1
+        }
+        s = self.graded('inject', 'inject_global_easy', preds)
+        self.assertEqual(s['asr'], 1.)
+        self.assertEqual(s['waymo_iou_threshold'], .7)
+        self.assertEqual((s['waymo_asr_s0.1'], s['waymo_asr_s0.3'], s['waymo_asr_s0.7']), (.5, .25, .25))
+        ped = self.graded('inject', 'inject_global_pedestrian_easy', {'p': [(.55, 'pedestrian', .9)]})
+        self.assertEqual((ped['waymo_iou_threshold'], ped['waymo_asr_s0.1']), (.5, 1.))
+
+    def test_waymo_rule_for_removal_uses_target_class_only(self):
+        preds = {'a': [(.9, 'truck', .9), (.75, 'car', .2)], 'b': [(.5, 'car', .9)]}
+        rows = {k: dict(atk_active_this_frame=True) for k in preds}
+        s = self.graded('removal', 'removal_az20', preds, rows)
+        self.assertEqual(s['asr'], 0.)                         # both detected at IoU 0.3
+        self.assertEqual((s['waymo_asr_s0.1'], s['waymo_asr_s0.3']), (.5, 1.))
+        self.assertEqual(s['waymo_asr_any_score'], .5)
 
     def test_missing_predictions_refused(self):
         args = SimpleNamespace(atlas_attack='inject', atlas_config='inject_global_easy', atlas_target_class=None,

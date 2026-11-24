@@ -16,11 +16,49 @@ import math
 import os
 import sys
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import export_nuscenes_hf as hf  # noqa: E402
+import pickle  # noqa: E402
+
+# export_nuscenes_hf.segment_rows reads injection metadata from spoof_annos as a dict
+# keyed by frame index, but the injection generators store a LIST of per-run records
+# (the same as run_annos), so every atk_perturbation / atk_seed / atk_trace_idx /
+# atk_yaw / atk_offset came out null. Fill them from the run whose window covers the
+# frame. Per-sweep generators (nuscenes_atlas_sweeps.py) also record the phantom points
+# kept in each of the ten sweeps, exported as atk_n_spoof_k_per_sweep.
+PER_SWEEP_FIELD = ('atk_n_spoof_k_per_sweep', pa.list_(pa.int64()))
+
+
+def _inject_runs(annos_file):
+    if not os.path.exists(annos_file):
+        return []
+    an = pickle.load(open(annos_file, 'rb'))
+    runs = an.get('run_annos') or an.get('spoof_annos') or []
+    return runs if isinstance(runs, list) else []
+
+
+def fill_inject_metadata(rows, runs):
+    per_sweep = False
+    for row in rows:
+        local = row['frame_index']
+        run = next((r for r in runs if r.get('span_window', r['window'])[0] <= local
+                    <= r.get('span_window', r['window'])[1]), None)
+        if run is None:
+            raise ValueError(f"{row['segment']}#{local}: attacked frame outside every attack run")
+        for k in hf.INJECT_ANNO:
+            row[f'atk_{k}'] = hf._scalar(run.get(k))
+        row['atk_offset'] = [float(x) for x in np.asarray(run['relative_position_offset']).reshape(-1)]
+        ks = (run.get('n_spoof_k_per_sweep') or {}).get(local)
+        if ks is not None:
+            per_sweep = True
+            if sum(ks) != row['atk_n_spoof_k']:
+                raise ValueError(f"{row['segment']}#{local}: per-sweep counts do not sum to n_spoof_k")
+            row['atk_n_spoof_k_per_sweep'] = [int(k) for k in ks]
+    return per_sweep
 
 
 def write_split(split, src_root, out_root, target_shard_gb):
@@ -30,6 +68,7 @@ def write_split(split, src_root, out_root, target_shard_gb):
     out_dir = os.path.join(out_root, 'data', split)
     os.makedirs(out_dir, exist_ok=True)
     schema = hf.build_schema(family, scheduled)
+    per_sweep = None
     seg_files = sorted(glob.glob(os.path.join(src_root, split, '*_d.pkl')))
     if not seg_files:
         raise FileNotFoundError(os.path.join(src_root, split))
@@ -48,6 +87,14 @@ def write_split(split, src_root, out_root, target_shard_gb):
     for i, sf in enumerate(seg_files, 1):
         af = os.path.join(annos_dir, os.path.basename(sf).replace('_d.pkl', '_a.pkl'))
         rows = list(hf.segment_rows(sf, af, family, scheduled))
+        if family == 'inject' and rows:
+            has = fill_inject_metadata(rows, _inject_runs(af))
+            if per_sweep is None:
+                per_sweep = has
+                if has:
+                    schema = schema.append(pa.field(*PER_SWEEP_FIELD))
+            elif has != per_sweep:
+                raise ValueError(f'{sf}: per-sweep and single-injection scenes mixed in one split')
         buf.extend(rows)
         n_rows += len(rows)
         if i % budget == 0 and buf:

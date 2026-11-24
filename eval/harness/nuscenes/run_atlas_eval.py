@@ -181,7 +181,8 @@ def infer_pcdet(args, spec, out, clean):
     cfg.LOCAL_RANK = 0
     # NuScenesDataset appends VERSION to DATA_PATH; absolute info paths support any metadata root.
     cfg.DATA_CONFIG.DATA_PATH = str(args.dataroot.parent)
-    cfg.DATA_CONFIG.INFO_PATH['test'] = [str(args.dataroot / 'nuscenes_infos_10sweeps_val.pkl')]
+    # Camera-LiDAR models (BEVFusion) need the camera-augmented infos: manifest field info_file.
+    cfg.DATA_CONFIG.INFO_PATH['test'] = [str(args.dataroot / spec.get('info_file', 'nuscenes_infos_10sweeps_val.pkl'))]
     if clean:
         cfg.DATA_CONFIG.pop('ATLAS_MANIFEST', None)
     else:

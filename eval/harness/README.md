@@ -87,15 +87,31 @@ job instead of producing a silently degraded score.
 - Only the attacked frames shipped in ATLAS-nuScenes are evaluated, each with its own
   pre-accumulated 10-sweep cloud (columns `x, y, z, intensity, time`); no clean sweeps
   are added.
-- **ASR**: for `inject_*`, the fraction of attacked frames where a prediction of the
-  target class overlaps the phantom box `spoof_gt` at rotated 3D IoU ≥ threshold; for
-  `removal_*`, the fraction where the erased object is no longer detected. The
-  denominator is every attacked frame, not conditioned on the clean model detecting
-  anything.
+- **ASR** (`asr`): for `inject_*`, the fraction of attacked frames where a prediction of
+  the target class overlaps the phantom box `spoof_gt` at rotated 3D IoU ≥ threshold;
+  for `removal_*`, the fraction where the erased object is no longer detected. Neither
+  is conditioned on the clean model detecting anything.
+- **Denominators** follow the Waymo ATLAS kit. Injection counts every shipped attacked
+  frame, including frames whose phantom lost every point. Removal counts only frames
+  where the A-HFR firing gate fired (`atk_active_this_frame`): a frame whose gate did
+  not fire carries an unmodified cloud, so scoring it measures the detector's clean miss
+  rate rather than the attack. `asr_all_frames` (every scheduled frame, the earlier
+  definition), `num_inactive_frames` and `inactive_frames_missed` are reported too.
 - **Target class and IoU** follow from the configuration name: car configurations
   (`inject_global_easy`, `removal_az20`) score cars at IoU 0.3;
   `inject_*_pedestrian_*` scores pedestrians and `inject_*_cyclist_*` scores the
   nuScenes `bicycle` class, both at 0.5. `--target_class` / `--iou_thresh` override.
+- **Waymo rule** (`waymo_asr_s0.1` … `waymo_asr_s0.7`), reported next to `asr` with the
+  Waymo kit's thresholds: IoU 0.7 for car and 0.5 for pedestrian/bicycle, at score
+  cutoffs 0.1 / 0.3 / 0.5 / 0.7. For injection, the prediction of *any* class with the
+  highest IoU to the phantom must be of the target class (as `eval/scoring/atlas_metrics.py`);
+  for removal, only target-class predictions are matched (as
+  `atlas_removal_eval_only.py`), and `waymo_asr_any_score` drops the score floor.
+- **Difficulty** follows the Waymo kit too: `easy` is the sparsest third of a class's
+  traces (fewest points to spoof) and `hard` the densest (`atlas/build_nuscenes_traces_multiclass.py`).
+  Splits generated before this convention, including the original car splits
+  `inject_{global,relative}_{easy,hard}` built by `build_nuscenes_assets.py`, use the
+  reverse labels: their `easy` is the new `hard`.
 - **AP / mAP / NDS** are the devkit's own metrics over exactly the attacked tokens.
   Every real object in those frames is a ground truth; the injected phantom is not.
   Frames with no predictions count as empty samples, not as missing ones. These are

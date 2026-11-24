@@ -79,3 +79,10 @@ model behaviour:
 
 The harness runs the det3d models' own input pipelines and only replaces the
 point-cloud loader, so these repositories need no ATLAS hook.
+
+## Fade and other training configs
+
+`configs/` holds the remaining training configs used in the paper: the OpenPCDet GT / no-GT pairs
+(PointPillars, CenterPoint-PP, SECOND, VoxelNeXt, TransFusion-L, BEVFusion), the no-fade continuations
+(TransFusion-L, LION, DSVT, CenterFormer) and LION's E1 fine-tune. See [configs/README.md](configs/README.md),
+which also gives the BEVFusion initialization commands.
